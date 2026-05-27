@@ -1,0 +1,12 @@
+# OS
+.DS_Store
+Thumbs.db
+
+# Editors
+.vscode/
+.idea/
+*.bak
+*.swp
+
+# Build / dist artefacts (none yet; reserve for future)
+dist/
