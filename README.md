@@ -117,6 +117,10 @@ MIT — see [LICENSE](./LICENSE). Use it, fork it, ship modified versions, no ne
 
 ## Changelog
 
+### 1.0.1
+- Added Nexus + GitHub metadata so SN2ModSettings shows "View on Nexus" / "View on GitHub" buttons next to the mod.
+- No gameplay changes.
+
 ### 1.0.0
 - Initial release.
 - Battery capacity, charger speed, power generation multipliers (1–10× each).

@@ -1,7 +1,7 @@
 --[[
     SN2PowerTweaks — Battery / Charger / Generator multipliers for Subnautica 2
 
-    Version : 1.0.0
+    Version : 1.0.1
     Author  : MorlachAU
     License : MIT (see LICENSE)
 
@@ -23,11 +23,9 @@ local ConfigManager = require("ConfigManager")
 local MOD_INFO = {
     name = "SN2PowerTweaks",
     display = "Power Tweaks",
-    version = "1.0.0",
-    -- After publishing, uncomment and fill these in so SN2ModSettings shows
-    -- "View on Nexus" / "View on GitHub" buttons next to the mod:
-    -- github   = "MorlachAU/SN2PowerTweaks",
-    -- nexus_id = "XXX",  -- the digits in your Nexus mod URL
+    version = "1.0.1",
+    github   = "MorlachAU/SN2PowerTweaks",
+    nexus_id = "320",  -- nexusmods.com/subnautica2/mods/320
 }
 
 local SETTINGS = {
