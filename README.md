@@ -90,13 +90,15 @@ Three target classes, identified from a UE4SS CXX header dump:
 
 | Class path | Property | Notes |
 |---|---|---|
-| `/Script/UWEEquipment.UWEBattery` | `EnergyLevel`, `MaxEnergyLevel` (float) | Parent class of every battery type. One FindAllOf catches all subclasses. |
+| `/Script/UWEInventory.UWEItemType` | `TunableData` map → `MaxEnergyLevel` / `EnergyLevel` tags | Battery capacity is stored in each item type's tunable-data map (the same data the Better Batteries `.pak` mod edits). Editing it means newly-crafted batteries — and the tools/vehicles they're loaded into — carry the boosted capacity. The four battery item types are looked up by path with `StaticFindObject`. |
 | `/Script/UWEPower.UWEPowerTerminal` | `ChargeRate` (float) | Parent class of both Battery and Power Cell terminals. |
 | `/Script/UWEPower.UWEPowerGeneratorComponent` | `BasePowerGeneration` (float) | Component attached to every generator (solar / thermal / bio / hydro). Updates are applied via the `SetPowerGeneration()` UFunction, which fires `OnRep_BasePowerGeneration` so UI elements update too. |
 
-For each instance, the mod snapshots the vanilla base value on first sight (using the object's full name as a stable key), then enforces `current = base × multiplier`. This means sliding the multiplier later always computes from the true vanilla baseline, never compounds.
+For each target, the mod snapshots the vanilla base value on first sight, then enforces `value = base × multiplier`. Sliding the multiplier later always computes from the true vanilla baseline, so it never compounds.
 
-Spawn-time hooks via `NotifyOnNewObject` catch newly built / crafted items immediately (with a 100 ms delay so the game has finished initialising the object). A 1 Hz check polls SN2ModSettings for slider changes and re-applies when something moves.
+Chargers and generators are caught at spawn via `NotifyOnNewObject` (100 ms delay so the game has finished initialising the object). Battery item types load **lazily** — they only enter memory when the game first references them — so a 1 Hz loop re-applies battery capacity every few seconds to catch each type as it loads, and also reacts immediately to slider changes.
+
+**Limitation:** batteries already present in a save keep their original capacity — the value was baked into the instance when it was created. Newly-crafted batteries get the boost. (This is the trade-off of editing at runtime vs. a `.pak` mod that bakes the data before the save loads.)
 
 ---
 
@@ -116,6 +118,13 @@ MIT — see [LICENSE](./LICENSE). Use it, fork it, ship modified versions, no ne
 ---
 
 ## Changelog
+
+### 1.0.2
+- **Battery capacity now actually works.** In 1.0.0/1.0.1 it modified the runtime battery actor, which the game ignores for capacity — so there was no real effect. It now edits the battery's `ItemType.TunableData` (the true source, same data the Better Batteries `.pak` mod uses).
+- Newly-crafted batteries and power cells carry the boosted capacity into tools and vehicles.
+- Battery item types load lazily, so capacity is re-applied periodically to catch every type (Basic, Advanced, Power Cell, Fusion Power Cell) as it enters memory.
+- **Note:** batteries already in your save keep their original capacity — craft fresh ones to get the boost.
+- Charger and power-generation multipliers unchanged (they already worked).
 
 ### 1.0.1
 - Added Nexus + GitHub metadata so SN2ModSettings shows "View on Nexus" / "View on GitHub" buttons next to the mod.

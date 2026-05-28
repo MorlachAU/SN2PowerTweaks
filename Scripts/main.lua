@@ -1,21 +1,30 @@
 --[[
     SN2PowerTweaks — Battery / Charger / Generator multipliers for Subnautica 2
 
-    Version : 1.0.1
+    Version : 1.0.2
     Author  : MorlachAU
     License : MIT (see LICENSE)
 
     Three independent multipliers, all configurable in-game via SN2ModSettings:
-      - Battery / power cell capacity (MaxEnergyLevel)
-      - Battery terminal charge rate  (ChargeRate)
+      - Battery / power cell capacity   (UWEItemType.TunableData map)
+      - Battery terminal charge rate    (AUWEPowerTerminal.ChargeRate)
       - Base output of all power generators — solar, thermal, bio, hydro
 
-    Implementation note: each multiplier is applied through a common parent
-    class, so every Blueprint subclass is covered with one FindAllOf per
-    category. Class paths verified from a UE4SS CXX header dump:
-      /Script/UWEEquipment.UWEBattery
-      /Script/UWEPower.UWEPowerTerminal
-      /Script/UWEPower.UWEPowerGeneratorComponent
+    Battery capacity is stored in each item's UWEItemType.TunableData map
+    (TMap<FGameplayTag, float>) under the MaxEnergyLevel / EnergyLevel tags.
+    We edit those map entries directly — the same data the Better Batteries
+    .pak mod changes — so newly-crafted batteries (and the tools/vehicles
+    they're loaded into) carry the boosted capacity. ItemTypes load lazily,
+    so we re-apply periodically to catch each type as it comes into memory.
+
+    NOTE: batteries already in a save keep their original capacity (it was
+    baked when they were created). Craft fresh ones to get the boost.
+
+    Verified objects/paths (UE4SS dumps):
+      /Game/Data/ItemType/DA_BasicBattery_ItemType (+Advanced/PowerCell/PowerCellV2)
+      /Script/UWEInventory.UWEItemType:TunableData
+      /Script/UWEPower.UWEPowerTerminal:ChargeRate
+      /Script/UWEPower.UWEPowerGeneratorComponent:BasePowerGeneration
 ]]
 
 local ConfigManager = require("ConfigManager")
@@ -23,9 +32,9 @@ local ConfigManager = require("ConfigManager")
 local MOD_INFO = {
     name = "SN2PowerTweaks",
     display = "Power Tweaks",
-    version = "1.0.1",
+    version = "1.0.2",
     github   = "MorlachAU/SN2PowerTweaks",
-    nexus_id = "320",  -- nexusmods.com/subnautica2/mods/320
+    nexus_id = "320",
 }
 
 local SETTINGS = {
@@ -34,10 +43,10 @@ local SETTINGS = {
       type = "toggle", default = false },
 
     { key = "BatteryEnabled", title = "Boost Battery Capacity",
-      description = "Multiply MaxEnergyLevel on every battery and power cell (Basic, Advanced, PowerCell, PowerCellV2).",
+      description = "Multiply max charge on every battery and power cell (Basic, Advanced, PowerCell, PowerCellV2). Affects newly-crafted batteries.",
       type = "toggle", default = true },
     { key = "BatteryMultiplier", title = "Battery Capacity Multiplier (x)",
-      description = "1x = vanilla. Applies to both held batteries and ones in chargers / equipment.",
+      description = "1x = vanilla. Newly-crafted batteries hold this many times the energy.",
       type = "slider", default = 2, min = 1, max = 10, step = 1, format = "integer", enabled_by = "BatteryEnabled" },
 
     { key = "ChargerEnabled", title = "Boost Charger Speed",
@@ -55,23 +64,15 @@ local SETTINGS = {
       type = "slider", default = 2, min = 1, max = 10, step = 1, format = "integer", enabled_by = "PowerGenEnabled" }
 }
 
--- Hook up the SN2ModSettings UI
 local ConfigLib = ConfigManager.Setup(MOD_INFO, SETTINGS)
 ConfigLib:WriteManifest()
 
--- Live config (mirrors SETTINGS defaults)
 local Config = {
     Debug = false,
     BatteryEnabled = true,  BatteryMultiplier  = 2,
     ChargerEnabled = true,  ChargerMultiplier  = 2,
     PowerGenEnabled = true, PowerGenMultiplier = 2
 }
-
--- Per-object base value tracking. We snapshot the un-multiplied value on first sight,
--- so changing the slider later still computes from the true base (not the multiplied current).
-local BaseBatteryMax  = {}  -- full-name -> base MaxEnergyLevel
-local BaseChargerRate = {}  -- full-name -> base ChargeRate
-local BaseGenPower    = {}  -- full-name -> base BasePowerGeneration
 
 local function dbg(msg)
     if Config.Debug then print("[SN2PowerTweaks] " .. tostring(msg)) end
@@ -83,109 +84,112 @@ local function safeName(obj)
     return tostring(obj)
 end
 
--- ---- Per-object appliers ----
+-- =====================================================================
+-- BATTERY CAPACITY — edit the ItemType TunableData map
+-- =====================================================================
 
-local function applyToBattery(battery)
-    if not battery or not battery:IsValid() then return end
+local TAG_MAXENERGY = "ItemType.TunableData.MaxEnergyLevel"
+local TAG_ENERGY    = "ItemType.TunableData.EnergyLevel"
+
+local BATTERY_ITEMTYPES = {
+    "/Game/Data/ItemType/DA_BasicBattery_ItemType.DA_BasicBattery_ItemType",
+    "/Game/Data/ItemType/DA_AdvancedBattery_ItemType.DA_AdvancedBattery_ItemType",
+    "/Game/Data/ItemType/DA_PowerCell_ItemType.DA_PowerCell_ItemType",
+    "/Game/Data/ItemType/DA_PowerCellV2_ItemType.DA_PowerCellV2_ItemType",
+}
+
+-- "path|tag" -> vanilla base value (snapshotted once), so slider changes
+-- always recompute from the true base and never compound.
+local BatteryBase = {}
+
+local function applyBatteryCapacity()
     if not Config.BatteryEnabled then return end
-
-    local k = safeName(battery)
     local mult = Config.BatteryMultiplier
-    local currentMax = battery.MaxEnergyLevel
 
-    if not BaseBatteryMax[k] then
-        BaseBatteryMax[k] = currentMax
-        dbg("Battery first seen [" .. k .. "] baseMax=" .. tostring(currentMax))
-    end
-
-    local targetMax = BaseBatteryMax[k] * mult
-    if math.abs(currentMax - targetMax) > 0.01 then
-        -- Preserve charge ratio so a half-full battery stays half-full at the new cap
-        local ratio = 1.0
-        if currentMax > 0 then ratio = battery.EnergyLevel / currentMax end
-        battery.MaxEnergyLevel = targetMax
-        battery:SetEnergyLevel(targetMax * ratio)
+    for _, path in ipairs(BATTERY_ITEMTYPES) do
+        local it = StaticFindObject(path)          -- only finds loaded assets
+        if it and it:IsValid() then
+            pcall(function()
+                local map = it.TunableData
+                if not map then return end
+                map:ForEach(function(k, v)
+                    local okT, tag = pcall(function() return k:get().TagName:ToString() end)
+                    if okT and (tag == TAG_MAXENERGY or tag == TAG_ENERGY) then
+                        local bkey = path .. "|" .. tag
+                        local firstTime = (BatteryBase[bkey] == nil)
+                        if firstTime then BatteryBase[bkey] = v:get() end
+                        v:set(BatteryBase[bkey] * mult)
+                        if firstTime then
+                            dbg("Boosted " .. (path:match("DA_[%w]+") or path) .. " " .. tag ..
+                                " " .. tostring(BatteryBase[bkey]) .. " -> " .. tostring(BatteryBase[bkey] * mult))
+                        end
+                    end
+                end)
+            end)
+        end
     end
 end
+
+-- =====================================================================
+-- CHARGERS + GENERATORS — runtime instance modification
+-- =====================================================================
+
+local BaseChargerRate = {}
+local BaseGenPower    = {}
 
 local function applyToCharger(charger)
     if not charger or not charger:IsValid() then return end
     if not Config.ChargerEnabled then return end
-
     local k = safeName(charger)
-    local mult = Config.ChargerMultiplier
-
-    if not BaseChargerRate[k] then
-        BaseChargerRate[k] = charger.ChargeRate
-        dbg("Charger first seen [" .. k .. "] baseRate=" .. tostring(charger.ChargeRate))
-    end
-
-    charger.ChargeRate = BaseChargerRate[k] * mult
+    if not BaseChargerRate[k] then BaseChargerRate[k] = charger.ChargeRate end
+    charger.ChargeRate = BaseChargerRate[k] * Config.ChargerMultiplier
 end
 
 local function applyToGenerator(gen)
     if not gen or not gen:IsValid() then return end
     if not Config.PowerGenEnabled then return end
-
     local k = safeName(gen)
-    local mult = Config.PowerGenMultiplier
-
-    if not BaseGenPower[k] then
-        BaseGenPower[k] = gen.BasePowerGeneration
-        dbg("Generator first seen [" .. k .. "] basePower=" .. tostring(gen.BasePowerGeneration))
-    end
-
-    -- Use the proper UFUNCTION setter — it triggers OnRep_BasePowerGeneration
-    -- and the OnBasePowerGenerationChanged delegate so downstream UI updates.
-    gen:SetPowerGeneration(BaseGenPower[k] * mult)
+    if not BaseGenPower[k] then BaseGenPower[k] = gen.BasePowerGeneration end
+    gen:SetPowerGeneration(BaseGenPower[k] * Config.PowerGenMultiplier)
 end
 
--- ---- Bulk apply across every live instance ----
-
-local function applyAll()
-    dbg("applyAll() running")
-
-    local batteries = FindAllOf("UWEBattery")
-    if batteries then
-        for _, b in pairs(batteries) do applyToBattery(b) end
-    end
-
+local function applyChargersAndGenerators()
     local chargers = FindAllOf("UWEPowerTerminal")
-    if chargers then
-        for _, c in pairs(chargers) do applyToCharger(c) end
-    end
-
+    if chargers then for _, c in pairs(chargers) do applyToCharger(c) end end
     local generators = FindAllOf("UWEPowerGeneratorComponent")
-    if generators then
-        for _, g in pairs(generators) do applyToGenerator(g) end
-    end
+    if generators then for _, g in pairs(generators) do applyToGenerator(g) end end
 end
-
--- ---- Spawn hooks: apply immediately to newly created instances ----
--- Delay 100ms after spawn so the game has finished initialising the object.
-
-NotifyOnNewObject("/Script/UWEEquipment.UWEBattery", function(obj)
-    ExecuteWithDelay(100, function() applyToBattery(obj) end)
-end)
 
 NotifyOnNewObject("/Script/UWEPower.UWEPowerTerminal", function(obj)
     ExecuteWithDelay(100, function() applyToCharger(obj) end)
 end)
-
 NotifyOnNewObject("/Script/UWEPower.UWEPowerGeneratorComponent", function(obj)
     ExecuteWithDelay(100, function() applyToGenerator(obj) end)
 end)
 
--- ---- Periodic config check + initial sweep ----
+-- =====================================================================
+-- BOOTSTRAP
+-- =====================================================================
 
--- First sweep ~3s after Lua start, once the level has loaded enough actors.
-ExecuteWithDelay(3000, applyAll)
+ExecuteWithDelay(3000, function()
+    applyBatteryCapacity()
+    applyChargersAndGenerators()
+end)
 
--- Re-apply when the user moves a slider in SN2ModSettings.
+-- 1 Hz loop: react to slider changes immediately; every ~3s re-apply battery
+-- capacity so lazily-loaded ItemTypes get boosted as they enter memory.
+local tick = 0
 LoopAsync(1000, function()
     if ConfigLib:UpdateConfig(Config) then
-        dbg("Config changed → re-applying all multipliers")
-        applyAll()
+        dbg("Config changed -> re-applying")
+        applyBatteryCapacity()
+        applyChargersAndGenerators()
+    else
+        tick = tick + 1
+        if tick >= 3 then
+            tick = 0
+            applyBatteryCapacity()
+        end
     end
 end)
 
